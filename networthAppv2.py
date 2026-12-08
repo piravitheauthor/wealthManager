@@ -2,6 +2,7 @@ from datetime import datetime
 import io
 import json
 import re
+from google.auth.transport.requests import Request
 from google import genai
 from google.oauth2.service_account import Credentials
 import gspread
@@ -19,22 +20,22 @@ st.set_page_config(
 # 1. GOOGLE SSO AUTHENTICATION GATE
 # ==========================================
 if not st.user.is_logged_in:
-    st.title("🛡️ True Net Worth & Retirement Planner")
-    st.markdown(
-        "Sign in with your Google account to consolidate your CAS & brokerage statements, "
-        "estimate portfolio returns with Gemini AI, and save your progress privately to Google Sheets."
-    )
-    if st.button("🔐 Log in with Google", type="primary"):
-        st.login("google")
-    st.stop()
+  st.title("🛡️ True Net Worth & Retirement Planner")
+  st.markdown(
+      "Sign in with your Google account to consolidate your CAS & brokerage"
+      " statements, estimate portfolio returns with Gemini AI, and save your"
+      " progress privately to Google Sheets."
+  )
+  if st.button("🔐 Log in with Google", type="primary"):
+    st.login("google")
+  st.stop()
 
 # Sidebar User Header & Logout
 st.sidebar.markdown(f"👤 **{st.user.name}** (`{st.user.email}`)")
 if st.sidebar.button("Log out"):
-    st.logout()
-    st.stop()
+  st.logout()
+  st.stop()
 st.sidebar.markdown("---")
-
 
 # ==========================================
 # 2. HELPER FUNCTIONS (PARSING, GEMINI, SHEETS)
@@ -54,65 +55,114 @@ def clean_num(val_str):
 
 
 def parse_cas_pdf(uploaded_file):
-    with pdfplumber.open(uploaded_file) as pdf:
-        full_text = "\n".join(page.extract_text() or "" for page in pdf.pages)
+  with pdfplumber.open(uploaded_file) as pdf:
+    pages_text = [page.extract_text() or "" for page in pdf.pages]
 
-    full_text = re.sub(r"(\d),\s+(\d)", r"\1,\2", full_text)
-    full_text = re.sub(r"(\d)\.\s+(\d)", r"\1.\2", full_text)
-    blocks = re.split(r"(?=Folio No:\s*[\d/]+)", full_text)
-    holdings = []
+  full_text = "\n".join(pages_text)
+  full_text = re.sub(r"(\d),\s+(\d)", r"\1,\2", full_text)
+  full_text = re.sub(r"(\d)\.\s+(\d)", r"\1.\2", full_text)
 
-    for block in blocks:
-        if "Closing Unit Balance:" not in block or "ISIN:" not in block:
-            continue
-        units_m = re.search(r"Closing Unit Balance:\s*([\d,]+\.\d+)", block)
-        mkt_m = re.search(
-            r"Market Value on\s*[\d]{2}-[A-Za-z]{3}-\d{4}:\s*INR\s*([\d,]+\.\d+)",
-            block,
+  # 1. Optional: identify AMCs with non-zero market value in PORTFOLIO SUMMARY
+  active_amcs = set()
+  has_summary = "PORTFOLIO SUMMARY" in full_text.upper()
+  if has_summary:
+    summary_match = re.search(
+        r"PORTFOLIO SUMMARY(.*?)(?:\nDate\s*\||\nFolio No:)",
+        full_text,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if summary_match:
+      for line in summary_match.group(1).splitlines():
+        nums = re.findall(r"[\d,]+\.\d+", line)
+        if len(nums) >= 2:
+          mkt = clean_num(nums[-1])
+          amc_name = re.sub(r"\s*\|\s*.*$", "", line).strip().lower()
+          if mkt > 0 and amc_name and amc_name != "total":
+            active_amcs.add(amc_name)
+
+  # 2. Split into folio/scheme blocks and keep non-zero holdings
+  blocks = re.split(r"(?=Folio No:\s*[\d/]+)", full_text)
+  holdings = []
+
+  for block in blocks:
+    if "ISIN:" not in block:
+      continue
+
+    if has_summary and active_amcs:
+      block_lower = block.lower()
+      if not any(amc in block_lower for amc in active_amcs):
+        continue
+
+    mkt_m = re.search(
+        r"Market Value on\s*[\d]{2}-[A-Za-z]{3}-\d{4}\s*:\s*(?:INR\s*)?([\d,]+\.\d+)",
+        block,
+        re.IGNORECASE,
+    )
+    market_val = clean_num(mkt_m.group(1)) if mkt_m else 0.0
+
+    units_m = re.search(
+        r"Closing Unit Balance:\s*([\d,]+\.\d+)", block, re.IGNORECASE
+    )
+    units = clean_num(units_m.group(1)) if units_m else 0.0
+
+    if market_val <= 0 and units <= 0:
+      continue
+
+    cost_m = re.search(
+        r"Total Cost Value:\s*(?:INR\s*)?([\d,]+\.\d+)", block, re.IGNORECASE
+    )
+    cost_val = clean_num(cost_m.group(1)) if cost_m else 0.0
+
+    nav_m = re.search(
+        r"NAV on\s*[\d]{2}-[A-Za-z]{3}-\d{4}\s*:\s*(?:INR\s*)?([\d,]+\.\d+)",
+        block,
+        re.IGNORECASE,
+    )
+    nav = clean_num(nav_m.group(1)) if nav_m else 0.0
+    if nav <= 0 and units > 0 and market_val > 0:
+      nav = round(market_val / units, 4)
+
+    # Extract scheme name cleanly across wrapped lines before (Non-Demat)/(Demat) or ISIN:
+    scheme_m = re.search(
+        r"(?:Folio No:[^\n]*\n(?:[^\n]*\n){0,4})([A-Z0-9]+-\s*.*?)(?=\s*\((?:Non-Demat|Demat)\)|\s*-\s*ISIN:|\s*ISIN:)",
+        block,
+        re.DOTALL,
+    )
+    scrip = (
+        re.sub(r"\s+", " ", scheme_m.group(1)).strip()
+        if scheme_m
+        else "Unknown MF"
+    )
+
+    asset_class = (
+        "Debt"
+        if any(
+            k in scrip.lower()
+            for k in [
+                "liquid",
+                "debt",
+                "duration",
+                "arbitrage",
+                "overnight",
+                "money market",
+                "floating",
+            ]
         )
-        units = clean_num(units_m.group(1)) if units_m else 0.0
-        market_val = clean_num(mkt_m.group(1)) if mkt_m else 0.0
-        if units <= 0 and market_val <= 0:
-            continue
+        else "Equity"
+    )
 
-        scheme_m = re.search(
-            r"^[A-Z0-9]+-\s*(.*?)\s*\((?:Non-Demat|Demat)\)\s*-\s*ISIN:\s*([A-Z0-9]+)\s*\(\s*Advisor:\s*(.*?)\s*\)",
-            block,
-            re.MULTILINE | re.DOTALL,
-        )
-        nav_m = re.search(
-            r"NAV on\s*[\d]{2}-[A-Za-z]{3}-\d{4}:\s*INR\s*([\d,]+\.\d+)", block
-        )
-        cost_m = re.search(r"Total Cost Value:\s*([\d,]+\.\d+)", block)
+    holdings.append({
+        "Source": "Mutual Fund (CAS)",
+        "Scrip": scrip,
+        "Currency": "INR",
+        "Units": units,
+        "Price (INR)": nav,
+        "Cost Value (INR)": cost_val,
+        "Market Value (INR)": market_val,
+        "Asset Class": asset_class,
+    })
 
-        scrip = (
-            re.sub(r"\s+", " ", scheme_m.group(1)).strip()
-            if scheme_m
-            else "Unknown MF"
-        )
-        nav = clean_num(nav_m.group(1)) if nav_m else 0.0
-        cost_val = clean_num(cost_m.group(1)) if cost_m else 0.0
-        asset_class = (
-            "Debt"
-            if any(
-                k in scrip.lower()
-                for k in ["liquid", "debt", "duration", "arbitrage", "overnight"]
-            )
-            else "Equity"
-        )
-
-        holdings.append({
-            "Source": "Mutual Fund (CAS)",
-            "Scrip": scrip,
-            "Currency": "INR",
-            "Units": units,
-            "Price (INR)": nav,
-            "Cost Value (INR)": cost_val,
-            "Market Value (INR)": market_val,
-            "Asset Class": asset_class,
-        })
-
-    return pd.DataFrame(holdings)
+  return pd.DataFrame(holdings)
 
 
 def parse_generic_broker_file(uploaded_file, currency="INR", fx_rate=1.0):
@@ -271,7 +321,6 @@ def estimate_portfolio_return_with_gemini(df_holdings):
     except Exception as e:
         return 9.5, f"AI estimation fallback ({e})"
 
-
 def save_to_google_sheet(user_email, df_holdings, profile_dict):
   """Saves consolidated holdings and retirement assumptions to a Google Sheet in the user's Drive."""
   creds = get_user_drive_credentials()
@@ -286,12 +335,15 @@ def save_to_google_sheet(user_email, df_holdings, profile_dict):
   except gspread.SpreadsheetNotFound:
     sh = gc.create(sheet_title)
 
+  # Sanitize NaN / inf values so gspread JSON serialization succeeds
+  clean_df = df_holdings.replace([float("inf"), float("-inf")], 0.0).fillna("")
+
   # Tab 1: Holdings
   ws_holdings = sh.sheet1
   ws_holdings.update_title("Holdings")
   ws_holdings.clear()
   ws_holdings.update(
-      [df_holdings.columns.values.tolist()] + df_holdings.values.tolist()
+      [clean_df.columns.values.tolist()] + clean_df.values.tolist()
   )
 
   # Tab 2: Assumptions & Summary
@@ -306,7 +358,6 @@ def save_to_google_sheet(user_email, df_holdings, profile_dict):
   ws_summary.update(summary_rows)
 
   return sh.url
-
 
 def load_from_google_sheet(user_email):
   """Loads previously saved holdings from the user's Google Sheet."""
@@ -334,6 +385,103 @@ SCOPES = [
     "https://www.googleapis.com/auth/drive.file",
 ]
 
+def handle_drive_oauth_callback(redirect_uri=None):
+  """Exchanges Google OAuth ?code= immediately if present in URL query params."""
+  if redirect_uri is None:
+    auth_cfg = st.secrets.get("auth", {})
+    configured_uri = auth_cfg.get("redirect_uri")
+    redirect_uri = (
+        configured_uri.replace("/oauth2callback", "")
+        if configured_uri
+        else "https://wealthmanager.streamlit.app"
+    )
+
+  auth_code = st.query_params.get("code")
+  if not auth_code:
+    return
+
+  auth_section = st.secrets["auth"]
+  google_cfg = auth_section.get("google", auth_section)
+  client_config = {
+      "web": {
+          "client_id": google_cfg["client_id"],
+          "client_secret": google_cfg["client_secret"],
+          "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+          "token_uri": "https://oauth2.googleapis.com/token",
+      }
+  }
+  flow = Flow.from_client_config(
+      client_config,
+      scopes=SCOPES,
+      redirect_uri=redirect_uri,
+      autogenerate_code_verifier=False,
+  )
+  os.environ["OAUTHLIB_RELAX_TOKEN_SCOPE"] = "1"
+  try:
+    flow.fetch_token(code=auth_code)
+    st.session_state["gdrive_creds"] = flow.credentials
+    st.session_state.pop("skip_drive_connect", None)
+    st.query_params.clear()
+    st.rerun()
+  except Exception as e:
+    st.query_params.clear()
+    st.error(f"Could not complete Google Drive authorization: {e}")
+
+
+def build_drive_auth_url(redirect_uri=None):
+  if redirect_uri is None:
+    auth_cfg = st.secrets.get("auth", {})
+    configured_uri = auth_cfg.get("redirect_uri")
+    redirect_uri = (
+        configured_uri.replace("/oauth2callback", "")
+        if configured_uri
+        else "https://wealthmanager.streamlit.app"
+    )
+
+  auth_section = st.secrets["auth"]
+  google_cfg = auth_section.get("google", auth_section)
+  client_config = {
+      "web": {
+          "client_id": google_cfg["client_id"],
+          "client_secret": google_cfg["client_secret"],
+          "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+          "token_uri": "https://oauth2.googleapis.com/token",
+      }
+  }
+  flow = Flow.from_client_config(
+      client_config,
+      scopes=SCOPES,
+      redirect_uri=redirect_uri,
+      autogenerate_code_verifier=False,
+  )
+  auth_url, _ = flow.authorization_url(
+      access_type="offline", include_granted_scopes="true", prompt="consent"
+  )
+  return auth_url
+
+
+def get_user_drive_credentials(redirect_uri=None):
+  """Returns authorized Google Credentials for the current user, or renders a connect link."""
+  if "gdrive_creds" in st.session_state:
+    creds = st.session_state["gdrive_creds"]
+    if getattr(creds, "expired", False) and getattr(
+        creds, "refresh_token", None
+    ):
+      try:
+        creds.refresh(Request())
+        st.session_state["gdrive_creds"] = creds
+        return creds
+      except Exception:
+        del st.session_state["gdrive_creds"]
+    else:
+      return creds
+
+  auth_url = build_drive_auth_url(redirect_uri)
+  st.link_button(
+      "🔗 Connect Google Drive & Sheets (Your Account)", auth_url, type="primary"
+  )
+  return None
+
 def get_user_drive_credentials(redirect_uri=None):
   """Returns authorized Google Credentials for the current user, or renders a connect link."""
   if redirect_uri is None:
@@ -350,8 +498,6 @@ def get_user_drive_credentials(redirect_uri=None):
         creds, "refresh_token", None
     ):
       try:
-        from google.auth.transport.requests import Request
-
         creds.refresh(Request())
         st.session_state["gdrive_creds"] = creds
       except Exception:
