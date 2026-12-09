@@ -53,7 +53,6 @@ def clean_num(val_str):
     except ValueError:
         return 0.0
 
-
 def parse_cas_pdf(uploaded_file):
   with pdfplumber.open(uploaded_file) as pdf:
     pages_text = [page.extract_text() or "" for page in pdf.pages]
@@ -62,7 +61,6 @@ def parse_cas_pdf(uploaded_file):
   full_text = re.sub(r"(\d),\s+(\d)", r"\1,\2", full_text)
   full_text = re.sub(r"(\d)\.\s+(\d)", r"\1.\2", full_text)
 
-  # 1. Optional: identify AMCs with non-zero market value in PORTFOLIO SUMMARY
   active_amcs = set()
   has_summary = "PORTFOLIO SUMMARY" in full_text.upper()
   if has_summary:
@@ -76,22 +74,17 @@ def parse_cas_pdf(uploaded_file):
         nums = re.findall(r"[\d,]+\.\d+", line)
         if len(nums) >= 2:
           mkt = clean_num(nums[-1])
-          amc_name = re.sub(r"\s*\|\s*.*$", "", line).strip().lower()
+          amc_name = re.sub(r"\s*\|\s*.*$", "", line)
+          amc_name = re.sub(r"[\d,.\s]+$", "", amc_name).strip().lower()
           if mkt > 0 and amc_name and amc_name != "total":
             active_amcs.add(amc_name)
 
-  # 2. Split into folio/scheme blocks and keep non-zero holdings
   blocks = re.split(r"(?=Folio No:\s*[\d/]+)", full_text)
   holdings = []
 
   for block in blocks:
     if "ISIN:" not in block:
       continue
-
-    if has_summary and active_amcs:
-      block_lower = block.lower()
-      if not any(amc in block_lower for amc in active_amcs):
-        continue
 
     mkt_m = re.search(
         r"Market Value on\s*[\d]{2}-[A-Za-z]{3}-\d{4}\s*:\s*(?:INR\s*)?([\d,]+\.\d+)",
@@ -122,7 +115,6 @@ def parse_cas_pdf(uploaded_file):
     if nav <= 0 and units > 0 and market_val > 0:
       nav = round(market_val / units, 4)
 
-    # Extract scheme name cleanly across wrapped lines before (Non-Demat)/(Demat) or ISIN:
     scheme_m = re.search(
         r"(?:Folio No:[^\n]*\n(?:[^\n]*\n){0,4})([A-Z0-9]+-\s*.*?)(?=\s*\((?:Non-Demat|Demat)\)|\s*-\s*ISIN:|\s*ISIN:)",
         block,
