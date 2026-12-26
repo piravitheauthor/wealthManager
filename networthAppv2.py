@@ -2,7 +2,6 @@ from datetime import datetime, timezone
 import io
 import json
 import logging
-import os
 import re
 import sys
 import time
@@ -10,9 +9,6 @@ import urllib.parse
 import urllib.request
 
 from google import genai
-from google.auth.transport.requests import Request
-from google_auth_oauthlib.flow import Flow
-import gspread
 import matplotlib.pyplot as plt
 import pandas as pd
 import pdfplumber
@@ -123,105 +119,13 @@ def log_event(
 
 
 # ==========================================
-# 1. GOOGLE SSO AUTH GATE & DRIVE OAUTH
+# 1. GOOGLE SSO AUTH GATE (IDENTITY + LOGGING ONLY)
 # ==========================================
-SCOPES = [
-    "openid",
-    "https://www.googleapis.com/auth/userinfo.email",
-    "https://www.googleapis.com/auth/userinfo.profile",
-    "https://www.googleapis.com/auth/spreadsheets",
-    "https://www.googleapis.com/auth/drive.file",
-]
-
-
-def _resolve_drive_redirect_uri(redirect_uri: str | None = None) -> str:
-  if redirect_uri:
-    return redirect_uri
-  auth_cfg = st.secrets.get("auth", {}) if "auth" in st.secrets else {}
-  configured_uri = auth_cfg.get("redirect_uri")
-  if configured_uri:
-    return str(configured_uri).replace("/oauth2callback", "")
-  return "https://wealthmanager.streamlit.app"
-
-
-def _build_drive_flow(redirect_uri: str | None = None) -> Flow:
-  resolved_uri = _resolve_drive_redirect_uri(redirect_uri)
-  auth_section = st.secrets["auth"]
-  google_cfg = auth_section.get("google", auth_section)
-  client_config = {
-      "web": {
-          "client_id": google_cfg["client_id"],
-          "client_secret": google_cfg["client_secret"],
-          "auth_uri": "https://accounts.google.com/o/oauth2/auth",
-          "token_uri": "https://oauth2.googleapis.com/token",
-      }
-  }
-  return Flow.from_client_config(
-      client_config,
-      scopes=SCOPES,
-      redirect_uri=resolved_uri,
-      autogenerate_code_verifier=False,
-  )
-
-
-def handle_drive_oauth_callback(redirect_uri: str | None = None):
-  """Exchanges Google OAuth ?code= immediately if present in URL query params."""
-  auth_code = st.query_params.get("code")
-  if not auth_code or "auth" not in st.secrets:
-    return
-
-  os.environ["OAUTHLIB_RELAX_TOKEN_SCOPE"] = "1"
-  try:
-    flow = _build_drive_flow(redirect_uri)
-    flow.fetch_token(code=auth_code)
-    st.session_state["gdrive_creds"] = flow.credentials
-    st.query_params.clear()
-    st.rerun()
-  except Exception as e:
-    st.query_params.clear()
-    st.error(f"Could not complete Google Drive authorization: {e}")
-
-
-def build_drive_auth_url(redirect_uri: str | None = None) -> str:
-  flow = _build_drive_flow(redirect_uri)
-  auth_url, _ = flow.authorization_url(
-      access_type="offline", include_granted_scopes="true", prompt="consent"
-  )
-  return auth_url
-
-
-def get_user_drive_credentials(redirect_uri: str | None = None):
-  """Returns authorized Google Credentials for the current user, or renders a connect link."""
-  if "gdrive_creds" in st.session_state:
-    creds = st.session_state["gdrive_creds"]
-    if getattr(creds, "expired", False) and getattr(
-        creds, "refresh_token", None
-    ):
-      try:
-        creds.refresh(Request())
-        st.session_state["gdrive_creds"] = creds
-        return creds
-      except Exception:
-        del st.session_state["gdrive_creds"]
-    else:
-      return creds
-
-  if "auth" not in st.secrets:
-    st.warning("Missing `[auth]` in Streamlit Secrets for Drive/Sheets sync.")
-    return None
-
-  auth_url = build_drive_auth_url(redirect_uri)
-  st.link_button(
-      "🔗 Connect Google Drive & Sheets (Your Account)", auth_url, type="primary"
-  )
-  return None
-
-
 if not st.user.is_logged_in:
   st.title("🛡️ True Net Worth & Retirement Planner")
   st.markdown(
       "Sign in with Google to consolidate CAS & brokerage statements, estimate"
-      " returns with Gemini AI, and sync to Google Sheets or Excel/CSV."
+      " returns with Gemini AI, and export a local Excel/CSV snapshot."
   )
   if st.button("🔐 Log in with Google", type="primary"):
     st.login("google")
@@ -245,11 +149,9 @@ if st.sidebar.button("Log out"):
   st.stop()
 st.sidebar.markdown("---")
 
-handle_drive_oauth_callback()
-
 
 # ==========================================
-# 2. PARSERS, SHEETS & HELPERS
+# 2. PARSERS & HELPERS
 # ==========================================
 KNOWN_FUND_HINTS = {
     "primecap": ("VPMAX", "USD"),
@@ -661,14 +563,34 @@ def parse_cas_pdf(uploaded_file, password: str | None = None) -> pd.DataFrame:
     })
 
   if not holdings:
+    log_event(
+        message="CAS PDF parsed with zero non-zero holdings",
+        event="WARN_CAS_EMPTY",
+        details={
+            "file_name": file_name,
+            "pages": len(pages_text),
+            "summary_total": summary_total,
+        },
+    )
     return pd.DataFrame()
 
   df_out = pd.DataFrame(holdings)
   parsed_total = float(df_out["Market Value (INR)"].sum())
   if summary_total is not None and abs(parsed_total - summary_total) > 100.0:
+    gap = round(summary_total - parsed_total, 2)
+    log_event(
+        message="CAS parsed total differs from PORTFOLIO SUMMARY total",
+        event="WARN_CAS_RECONCILIATION_GAP",
+        details={
+            "file_name": file_name,
+            "summary_total_inr": summary_total,
+            "parsed_total_inr": round(parsed_total, 2),
+            "gap_inr": gap,
+        },
+    )
     st.warning(
         f"⚠️ CAS summary shows ₹ {summary_total:,.0f} vs parsed"
-        f" ₹ {parsed_total:,.0f}."
+        f" ₹ {parsed_total:,.0f} (gap ₹ {gap:,.0f}). Logged."
     )
   return df_out
 
@@ -709,7 +631,9 @@ def parse_generic_broker_file(
 
     def pick_series(cols):
       col = next((c for c in cols if c in df.columns), None)
-      return df[col].apply(clean_num) if col is not None else None
+      if col is not None:
+        return df[col].apply(clean_num)
+      return None
 
     scrip_col = next(
         (
@@ -817,6 +741,11 @@ def parse_generic_broker_file(
     return parsed.reset_index(drop=True)
   except Exception as e:
     st.error(f"Error parsing {file_name}: {e}")
+    log_event(
+        message="Failed to parse brokerage file",
+        event="ERROR_BROKER_PARSE",
+        details={"file_name": file_name, "error": str(e)},
+    )
     return pd.DataFrame()
 
 
@@ -914,77 +843,28 @@ def estimate_portfolio_return_with_gemini(
 
   curr_cagr = float(out["conservative_cagr_pct"])
   rec_cagr = float(out["recommended_cagr_pct"])
-  eq_drop = eq_pct - float(out["recommended_equity_pct"])
+  rec_eq_val = float(out["recommended_equity_pct"])
+  eq_drop = eq_pct - rec_eq_val
+
+  # Directional sanity guard (works for both equity-heavy and debt-heavy users)
   if eq_drop > 15.0 and rec_cagr >= curr_cagr:
     out["recommended_cagr_pct"] = max(
         6.5, round(curr_cagr - min(3.0, eq_drop * 0.05), 1)
     )
   elif eq_drop < -15.0 and rec_cagr <= curr_cagr:
+    eq_gain = abs(eq_drop)
     out["recommended_cagr_pct"] = min(
-        14.0, round(curr_cagr + min(3.0, abs(eq_drop) * 0.05), 1)
+        14.0, round(curr_cagr + min(3.0, eq_gain * 0.05), 1)
     )
 
   out["rationale"] = f"{out['rationale']} (model: {used_model})"
   return out
 
 
-def save_to_google_sheet(
-    user_email: str, df_holdings: pd.DataFrame, profile_dict: dict
-) -> str | None:
-  creds = get_user_drive_credentials()
-  if not creds:
-    return None
-  gc = gspread.authorize(creds)
-  sheet_title = f"TrueNetWorth_{user_email}"
-  try:
-    sh = gc.open(sheet_title)
-  except gspread.SpreadsheetNotFound:
-    sh = gc.create(sheet_title)
-
-  clean_df = df_holdings.replace([float("inf"), float("-inf")], 0.0).fillna("")
-  ws_holdings = sh.sheet1
-  ws_holdings.update_title("Holdings")
-  ws_holdings.clear()
-  ws_holdings.update(
-      [clean_df.columns.values.tolist()] + clean_df.values.tolist()
-  )
-
-  try:
-    ws_summary = sh.worksheet("Plan_Summary")
-  except gspread.WorksheetNotFound:
-    ws_summary = sh.add_worksheet(title="Plan_Summary", rows=30, cols=5)
-  ws_summary.clear()
-  ws_summary.update(
-      [["Metric", "Value"]] + [[k, str(v)] for k, v in profile_dict.items()]
-  )
-  return sh.url
-
-
-def load_from_google_sheet(user_email: str) -> pd.DataFrame:
-  creds = get_user_drive_credentials()
-  if not creds:
-    return pd.DataFrame()
-  gc = gspread.authorize(creds)
-  try:
-    sh = gc.open(f"TrueNetWorth_{user_email}")
-    ws = sh.worksheet("Holdings")
-    return pd.DataFrame(ws.get_all_records())
-  except Exception:
-    return pd.DataFrame()
-
-
 # ==========================================
-# 3. SIDEBAR: SNAPSHOT, SHEETS, FILES & PROFILE
+# 3. SIDEBAR: SNAPSHOT, FILES & PROFILE
 # ==========================================
 st.title("🛡️ True Net Worth & Retirement Trajectory Simulator")
-
-if st.sidebar.button("📥 Load Last Saved Portfolio from Google Sheets"):
-  saved_df = load_from_google_sheet(current_email)
-  if not saved_df.empty:
-    st.session_state["loaded_sheet_df"] = saved_df
-    st.sidebar.success("Loaded saved portfolio from Google Sheets!")
-  else:
-    st.sidebar.info("No saved Google Sheet found yet (or connect Drive first).")
 
 snapshot_file = st.sidebar.file_uploader(
     "📥 Load Saved Snapshot (.xlsx / .csv)", type=["xlsx", "csv"]
@@ -1047,13 +927,6 @@ st.session_state.setdefault("last_applied_fx", active_fx)
 
 all_dfs = []
 
-if "loaded_sheet_df" in st.session_state:
-  sheet_df = st.session_state["loaded_sheet_df"].copy()
-  for col in ["Units", "Price (INR)", "Cost Value (INR)", "Market Value (INR)"]:
-    if col in sheet_df.columns:
-      sheet_df[col] = sheet_df[col].apply(clean_num)
-  all_dfs.append(sheet_df)
-
 if snapshot_file:
   snap_df = (
       pd.read_excel(snapshot_file, sheet_name="Holdings")
@@ -1101,8 +974,8 @@ master_df = (
 
 if master_df.empty:
   st.info(
-      "👈 Upload a CAS PDF, brokerage CSV/Excel, snapshot, Google Sheet, or"
-      " manual asset to begin."
+      "👈 Upload a CAS PDF, brokerage CSV/Excel, snapshot, or manual asset to"
+      " begin."
   )
   st.stop()
 
@@ -1111,17 +984,25 @@ tab_app, tab_guide = st.tabs(["📊 Planner", "❓ How to Use"])
 with tab_guide:
   st.subheader("Quick Start Guide")
   st.markdown("""
-  1. **Load or upload statements** in the sidebar (Google Sheet sync, CAS PDF, brokerage CSV/Excel, or snapshot).
-  2. **Review tickers & FX** in the Holdings table; use **✨ Auto-Guess Tickers** and **🔄 Refresh Yahoo Prices**.
-  3. **Estimate & simulate**: click **✨ Estimate Return with Gemini AI**, tune inputs, and watch the pie charts and projections update.
-  4. **Save & export** to Google Sheets or Excel/CSV at the bottom of **Planner**.
+  1. **Upload statements** in the sidebar:
+     - **CAMS/KFintech CAS PDF** (enter the PDF password if locked).
+     - **Brokerage CSV/Excel** reports (multiple files allowed).
+     - Or load a previously exported `.xlsx` / `.csv` snapshot.
+  2. **Review & fix tickers/currency** in the Holdings table:
+     - Click **✨ Auto-Guess Tickers (Gemini)** to map mutual funds (`MF:<code>`) and stocks.
+     - Click **🔄 Refresh Yahoo Prices** to pull latest NAVs/prices and USD→INR rates.
+  3. **Run the Retirement Simulator**:
+     - Click **✨ Estimate Return with Gemini AI** to pre-fill expected return, withdrawal, inflation, and age-90 projection.
+     - Adjust any field freely—the **Allocation Pie Charts** and **Corpus Trajectory** update immediately.
+  4. **Export** your snapshot to Excel (`.xlsx`) or CSV anytime from the bottom of the **Planner** tab.
   """)
 
 with tab_app:
   # ==========================================
-  # 5. HOLDINGS TABLE & METRICS
+  # 5. HOLDINGS TABLE (WITH CURRENCY DROPDOWN) & METRICS
   # ==========================================
   st.subheader("📋 Consolidated Portfolio Holdings")
+
   override_map = st.session_state.setdefault("holdings_override_map", {})
   refreshed_map = st.session_state.setdefault("refreshed_prices_map", {})
 
@@ -1147,10 +1028,14 @@ with tab_app:
 
   b_col1, b_col2, b_col3, b_col4, b_col5 = st.columns([1.2, 1.5, 1.7, 1.8, 1.2])
   usd_fx_live = b_col1.number_input(
-      "USD → INR Rate", min_value=1.0, step=0.25, key="usd_fx_live_input"
+      "USD → INR Rate",
+      min_value=1.0,
+      step=0.25,
+      key="usd_fx_live_input",
   )
   new_fx = float(usd_fx_live)
   old_fx = float(st.session_state.get("last_applied_fx", new_fx))
+
   b_col2.button("🌐 Fetch Live USD/INR", on_click=_fetch_live_fx_callback)
 
   if b_col3.button("✨ Auto-Guess Tickers (Gemini)"):
@@ -1161,17 +1046,18 @@ with tab_app:
   if b_col4.button("🔄 Refresh Yahoo Prices"):
     tickers_list = editor_df["Ticker"].fillna("").astype(str).tolist()
     price_map = fetch_yf_prices(tuple(tickers_list))
-    mf_nav_map = {
-        sym: nav_val
-        for sym in {
-            t.strip().upper()
-            for t in tickers_list
-            if t.strip().upper().startswith("MF:")
-        }
-        if (nav_val := fetch_mfapi_latest_nav(sym.split(":", 1)[1]))
-        and nav_val > 0
-    }
-    updated_count = fx_scaled_count = 0
+    mf_nav_map = {}
+    for sym in {
+        t.strip().upper()
+        for t in tickers_list
+        if t.strip().upper().startswith("MF:")
+    }:
+      nav_val = fetch_mfapi_latest_nav(sym.split(":", 1)[1])
+      if nav_val and nav_val > 0:
+        mf_nav_map[sym] = nav_val
+
+    updated_count = 0
+    fx_scaled_count = 0
     for _, row in editor_df.iterrows():
       sym = str(row.get("Ticker") or "").strip().upper()
       curr = str(row.get("Currency") or "").strip().upper()
@@ -1179,6 +1065,7 @@ with tab_app:
       px_inr = clean_num(row.get("Price (INR)"))
       mkt_inr = clean_num(row.get("Market Value (INR)"))
       key = _holding_key(row)
+
       if sym in mf_nav_map and units > 0:
         nav_val = mf_nav_map[sym]
         refreshed_map[key] = {
@@ -1187,10 +1074,11 @@ with tab_app:
         }
         updated_count += 1
       elif sym in price_map and units > 0:
+        px_local = price_map[sym]
         fx = new_fx if curr == "USD" else 1.0
         refreshed_map[key] = {
-            "Price (INR)": price_map[sym] * fx,
-            "Market Value (INR)": units * price_map[sym] * fx,
+            "Price (INR)": px_local * fx,
+            "Market Value (INR)": units * px_local * fx,
         }
         updated_count += 1
       elif curr == "USD" and old_fx > 0 and abs(new_fx - old_fx) > 1e-6:
@@ -1200,22 +1088,24 @@ with tab_app:
             "Market Value (INR)": mkt_inr * ratio,
         }
         fx_scaled_count += 1
+
     st.session_state["last_applied_fx"] = new_fx
     st.toast(
-        f"Refreshed {updated_count} price(s), rescaled {fx_scaled_count} USD"
-        " row(s)."
+        f"Refreshed {updated_count} price(s), rescaled {fx_scaled_count}"
+        " USD row(s)."
     )
     st.rerun()
 
   if b_col5.button("🧹 Clear Edits"):
-    for k in (
-        "holdings_override_map",
-        "refreshed_prices_map",
-        "ticker_guess_cache",
-        "loaded_sheet_df",
-    ):
-      st.session_state.pop(k, None)
+    st.session_state.pop("holdings_override_map", None)
+    st.session_state.pop("refreshed_prices_map", None)
+    st.session_state.pop("ticker_guess_cache", None)
     st.rerun()
+
+  st.caption(
+      "Select a row's **Currency** in the dropdown below. Switching a row from"
+      " blank/INR to USD scales Price & Market Value by USD → INR."
+  )
 
   edited_df = st.data_editor(
       editor_df,
@@ -1246,6 +1136,8 @@ with tab_app:
       and prev_currencies != new_currencies
   ):
     for idx, (old_c, new_c) in enumerate(zip(prev_currencies, new_currencies)):
+      if old_c == new_c:
+        continue
       if old_c in {"", "INR"} and new_c == "USD" and new_fx:
         edited_df.iloc[idx, edited_df.columns.get_loc("Price (INR)")] = (
             clean_num(edited_df.iloc[idx]["Price (INR)"]) * new_fx
@@ -1262,6 +1154,7 @@ with tab_app:
         )
 
   _record_overrides_from_df(edited_df)
+
   master_df = edited_df.copy()
   for col in ["Units", "Price (INR)", "Cost Value (INR)", "Market Value (INR)"]:
     master_df[col] = master_df[col].apply(clean_num)
@@ -1302,12 +1195,43 @@ with tab_app:
   )
   c4.metric("Asset Split", f"Eq: {eq_pct:.1f}% | Debt: {debt_pct:.1f}%")
 
+  fb1, fb2, fb3 = st.columns([3, 1, 1])
+  fb1.caption("Does this consolidated total match your statements?")
+  if fb2.button("👍 Yes, looks right"):
+    log_event(
+        message="User confirmed portfolio total",
+        event="INFO_TOTAL_CONFIRMED",
+        details={"net_worth_inr": round(total_mkt, 2), "rows": len(master_df)},
+    )
+    st.toast("Thanks for confirming!")
+  if fb3.button("⚠️ No, mismatch"):
+    st.session_state["show_mismatch_form"] = True
+
+  if st.session_state.get("show_mismatch_form"):
+    exp_val = st.number_input(
+        "Expected Total Value (INR)", min_value=0.0, step=10000.0
+    )
+    note = st.text_input("Which fund/file is off? (optional)")
+    if st.button("Send Diagnostic Report"):
+      log_event(
+          message="User reported portfolio mismatch",
+          event="WARN_USER_MISMATCH",
+          details={
+              "parsed_inr": round(total_mkt, 2),
+              "expected_inr": exp_val,
+              "note": note,
+          },
+      )
+      st.session_state["show_mismatch_form"] = False
+      st.success("Logged.")
+
   st.markdown("---")
 
   # ==========================================
   # 6. AGE-AWARE ALLOCATION & GEMINI SIMULATOR
   # ==========================================
   st.subheader("🧭 Current vs. Recommended Allocation")
+
   rec_eq_default, rec_debt_default = recommended_asset_split_for_age(age)
   st.session_state.setdefault("ai_cagr", 10.0)
   st.session_state.setdefault("ai_rec_cagr", 8.5)
@@ -1334,15 +1258,16 @@ with tab_app:
       "ai_cons",
       [
           "Heavy equity exposure brings sharp upswings and downturns.",
-          "Sequence-of-returns risk can leave you cash-starved in bear markets.",
+          "Sequence-of-returns risk can leave you cash-starved or forced to"
+          " sell low in a bear market.",
       ],
   )
   st.session_state.setdefault(
       "ai_smoothing",
       [
-          "A debt/liquid buffer funds near-term withdrawals without selling"
+          "A debt/liquid buffer funds near-term living expenses without selling"
           " equities.",
-          "Rebalancing trims frothy rallies and cushions drawdowns.",
+          "Rebalancing trims frothy rallies and cushions multi-year drawdowns.",
       ],
   )
 
@@ -1375,6 +1300,7 @@ with tab_app:
     rec_cagr = float(st.session_state["ai_rec_cagr"])
     diff_cagr = rec_cagr - curr_cagr
     sign = "+" if diff_cagr >= 0 else ""
+
     st.pyplot(fig, clear_figure=True)
     st.caption(
         f"Est. Return: **{rec_cagr:.1f}%** ({sign}{diff_cagr:.1f}% vs. current"
@@ -1397,24 +1323,26 @@ with tab_app:
 
   st.markdown("---")
   st.subheader("🎛️ Interactive Return & Withdrawal Simulator")
+
   a1, a2 = st.columns([1.2, 3.8])
   if a1.button("✨ Estimate Return with Gemini AI"):
     with st.spinner("Analyzing portfolio & retirement runway..."):
       plan = estimate_portfolio_return_with_gemini(
           master_df, age=age, total_mkt=total_mkt, eq_pct=eq_pct
       )
-      for st_k, pl_k in [
-          ("ai_cagr", "conservative_cagr_pct"),
-          ("ai_rec_cagr", "recommended_cagr_pct"),
-          ("ai_withdrawal_inr", "recommended_withdrawal_inr"),
-          ("ai_inflation_pct", "recommended_inflation_pct"),
-          ("ai_rec_eq_pct", "recommended_equity_pct"),
-          ("ai_rec_debt_pct", "recommended_debt_pct"),
-      ]:
-        st.session_state[st_k] = float(plan[pl_k])
+      st.session_state["ai_cagr"] = float(plan["conservative_cagr_pct"])
+      st.session_state["ai_rec_cagr"] = float(plan["recommended_cagr_pct"])
+      st.session_state["ai_withdrawal_inr"] = float(
+          plan["recommended_withdrawal_inr"]
+      )
+      st.session_state["ai_inflation_pct"] = float(
+          plan["recommended_inflation_pct"]
+      )
       st.session_state["ai_end_age"] = int(
           max(age + 5, plan.get("project_until_age", 90))
       )
+      st.session_state["ai_rec_eq_pct"] = float(plan["recommended_equity_pct"])
+      st.session_state["ai_rec_debt_pct"] = float(plan["recommended_debt_pct"])
       st.session_state["ai_rationale"] = str(plan["rationale"])
       st.session_state["ai_pros"] = list(plan["current_pros"])
       st.session_state["ai_cons"] = list(plan["current_cons"])
@@ -1513,10 +1441,10 @@ with tab_app:
   )
 
   # ==========================================
-  # 8. SAVE TO GOOGLE SHEETS & LOCAL EXPORT
+  # 8. LOCAL EXCEL / CSV EXPORT
   # ==========================================
   st.markdown("---")
-  st.subheader("💾 Sync to Google Sheets & Export")
+  st.subheader("💾 Export Consolidated Portfolio & Plan")
 
   profile_summary = {
       "User Email": current_email,
@@ -1534,14 +1462,6 @@ with tab_app:
       [{"Metric": k, "Value": str(v)} for k, v in profile_summary.items()]
   )
 
-  if st.button(
-      "☁️ Save Consolidated Portfolio & Plan to Google Sheets", type="primary"
-  ):
-    with st.spinner("Syncing to Google Sheets..."):
-      sheet_url = save_to_google_sheet(current_email, master_df, profile_summary)
-      if sheet_url:
-        st.success(f"Saved successfully! [Open your Google Sheet]({sheet_url})")
-
   xlsx_buf = io.BytesIO()
   with pd.ExcelWriter(xlsx_buf, engine="openpyxl") as writer:
     master_df.to_excel(writer, sheet_name="Holdings", index=False)
@@ -1557,6 +1477,7 @@ with tab_app:
       mime=(
           "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
       ),
+      type="primary",
   )
   dc.download_button(
       "📄 Download Holdings (.csv)",
